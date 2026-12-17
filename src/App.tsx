@@ -608,8 +608,8 @@ function generateSampleSlipDataUrl(variant = 0) {
 // 3. ระบบเรียก Gemini API อ่านสลิปโอนเงินธนาคารไทย (Structured Output + Backoff)
 // ============================================================================
 
-async function callGeminiSlipParser(base64Data, mimeType, categories) {
-  const apiKey = ''; // Runtime จะเติมให้โดยอัตโนมัติ
+async function callGeminiSlipParser(base64Data, mimeType, categories, userApiKey = '') {
+  const apiKey = (userApiKey || '').trim();
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
 
   const categoryListText = categories
@@ -703,6 +703,9 @@ ${categoryListText}`;
           await new Promise((r) => setTimeout(r, delays[attempt]));
           continue;
         }
+        if (response.status === 400 || response.status === 403) {
+          throw new Error('MISSING_OR_INVALID_API_KEY');
+        }
         throw new Error(`HTTP ${response.status}`);
       }
 
@@ -775,6 +778,7 @@ export default function App() {
             lastAccountId: 'acc_kbank',
             eveningReminderTime: '20:30',
             eveningReminderEnabled: true,
+            geminiApiKey: '',
           };
     } catch {
       return {
@@ -782,6 +786,7 @@ export default function App() {
         lastAccountId: 'acc_kbank',
         eveningReminderTime: '20:30',
         eveningReminderEnabled: true,
+        geminiApiKey: '',
       };
     }
   });
@@ -1381,6 +1386,11 @@ export default function App() {
             accounts={computedAccounts}
             categories={categories}
             existingTransactions={transactions}
+            geminiApiKey={settings.geminiApiKey || ''}
+            onGoToApiKeySettings={() => {
+              setSlipModalOpen(false);
+              setActiveTab('settings');
+            }}
             onSaveBatch={(items) => {
               items.forEach((item) => handleSaveTransaction(item));
               setSlipModalOpen(false);
@@ -2352,6 +2362,8 @@ function SlipScannerModal({
   accounts,
   categories,
   existingTransactions,
+  geminiApiKey,
+  onGoToApiKeySettings,
   onSaveBatch,
 }) {
   const fileInputRef = useRef(null);
@@ -2449,7 +2461,12 @@ function SlipScannerModal({
           prev.map((item) => (item.id === targetId ? { ...item, previewUrl: resized.dataUrl } : item))
         );
 
-        const aiJson = await callGeminiSlipParser(resized.base64, resized.mimeType, categories);
+        const aiJson = await callGeminiSlipParser(
+          resized.base64,
+          resized.mimeType,
+          categories,
+          geminiApiKey
+        );
         const mappedForm = mapAiResultToForm(aiJson);
 
         setQueue((prev) =>
@@ -2464,13 +2481,17 @@ function SlipScannerModal({
           )
         );
       } catch (err) {
+        const isKeyError = err?.message === 'MISSING_OR_INVALID_API_KEY' || !geminiApiKey?.trim();
         setQueue((prev) =>
           prev.map((item) =>
             item.id === targetId
               ? {
                   ...item,
                   status: 'error',
-                  error: 'ไม่สามารถอ่านข้อมูลจากภาพนี้ได้ กรุณาลองใหม่หรือกรอกเอง',
+                  isKeyError,
+                  error: isKeyError
+                    ? 'ยังไม่ได้ใส่ Gemini API Key หรือคีย์ไม่ถูกต้อง (ไปที่แท็บ บัญชี & ตั้งค่า เพื่อวางคีย์ฟรีของ Google)'
+                    : 'ไม่สามารถอ่านข้อมูลจากภาพนี้ได้ กรุณาลองใหม่หรือกรอกเอง',
                 }
               : item
           )
@@ -2679,9 +2700,18 @@ function SlipScannerModal({
                 )}
 
                 {currentItem.status === 'error' && (
-                  <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs">
-                    <p className="font-bold mb-1">เกิดข้อผิดพลาดในการอ่านสลิป</p>
+                  <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs space-y-2.5">
+                    <p className="font-bold">เกิดข้อผิดพลาดในการอ่านสลิป</p>
                     <p>{currentItem.error}</p>
+                    {currentItem.isKeyError && onGoToApiKeySettings && (
+                      <button
+                        type="button"
+                        onClick={onGoToApiKeySettings}
+                        className="px-3.5 py-2 rounded-xl bg-slate-900 text-white font-bold text-xs hover:bg-slate-800 transition"
+                      >
+                        ไปใส่ Gemini API Key ในหน้าตั้งค่า →
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -3091,216 +3121,56 @@ function BudgetsAndRecurringView({
 
   return (
     <div className="space-y-5">
-      {/* 1. Monthly Category Budgets Editor */}
-      <section className="bg-white rounded-3xl p-4 border border-slate-200/80 shadow-sm">
-        <h2 className="text-sm font-bold text-slate-800 mb-1">ตั้งงบประมาณรายเดือนตามหมวดหมู่</h2>
-        <p className="text-xs text-slate-500 mb-4">
-          ระบบจะเปลี่ยนแถบสถานะเป็นสีส้มเมื่อใช้ถึง 80% และสีแดงเมื่อเกินงบที่ตั้งไว้
-        </p>
-
-        <div className="space-y-3">
-          {categoryStats.map((cat) => (
-            <div
-              key={cat.id}
-              className="p-3 rounded-2xl bg-slate-50 border border-slate-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-            >
-              <div className="flex items-center gap-2.5">
-                <span className="text-xl">{cat.emoji}</span>
-                <div>
-                  <p className="text-xs font-bold text-slate-800">{cat.name}</p>
-                  <p className="text-[11px] text-slate-500">
-                    ใช้ไปแล้ว {formatTHB(cat.spent)} ({cat.pct}%)
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-500">งบ/เดือน:</span>
-                <input
-                  type="number"
-                  step="100"
-                  value={cat.limit || ''}
-                  onChange={(e) => handleBudgetChange(cat.id, e.target.value)}
-                  placeholder="ไม่จำกัด"
-                  className="w-28 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-right"
-                />
-                <span className="text-xs text-slate-400">฿</span>
-              </div>
+      {/* 0. Gemini API Key Setup for Real Slip Reading */}
+      <section className="bg-white rounded-3xl p-4 border border-emerald-200 shadow-sm space-y-3">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5" />
             </div>
-          ))}
-        </div>
-      </section>
-
-      {/* 2. Recurring Rules Management */}
-      <section className="bg-white rounded-3xl p-4 border border-slate-200/80 shadow-sm space-y-4">
-        <div>
-          <h2 className="text-sm font-bold text-slate-800">รายการประจำอัตโนมัติ (Recurring)</h2>
-          <p className="text-xs text-slate-500">
-            ตั้งค่าผ่อน ค่าเน็ต หรือรายการโอนออมประจำ เพื่อกดบันทึกในคลิกเดียวไม่ลืม
-          </p>
-        </div>
-
-        {/* Add Recurring Form */}
-        <form onSubmit={handleAddRecurring} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <input
-              type="text"
-              value={newRuleTitle}
-              onChange={(e) => setNewRuleTitle(e.target.value)}
-              placeholder="ชื่อรายการ เช่น ค่าเน็ต, ผ่อนรถ..."
-              className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs"
-            />
-            <input
-              type="number"
-              value={newRuleAmount}
-              onChange={(e) => setNewRuleAmount(e.target.value)}
-              placeholder="จำนวนเงิน (บาท)"
-              className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs"
-            />
-            <select
-              value={newRuleFreq}
-              onChange={(e) => setNewRuleFreq(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold"
-            >
-              <option value="monthly">รอบ: ทุกเดือน</option>
-              <option value="weekly">รอบ: ทุกสัปดาห์</option>
-              <option value="daily">รอบ: ทุกวัน</option>
-              <option value="yearly">รอบ: ทุกปี</option>
-            </select>
+            <div>
+              <h2 className="text-sm font-bold text-slate-800">ตั้งค่า Gemini API Key (สำหรับอ่านสลิปจริง)</h2>
+              <p className="text-xs text-slate-500">
+                รับคีย์ฟรีได้ที่ <span className="font-semibold text-emerald-700">aistudio.google.com/apikey</span> แล้วนำมาวางด้านล่าง (เก็บไว้ในเครื่องคุณเท่านั้น)
+              </p>
+            </div>
           </div>
+          {settings.geminiApiKey ? (
+            <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 shrink-0">
+              เชื่อมต่อแล้ว
+            </span>
+          ) : (
+            <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-700 shrink-0">
+              ยังไม่ใส่คีย์
+            </span>
+          )}
+        </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <select
-              value={newRuleType}
-              onChange={(e) => setNewRuleType(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold"
-            >
-              <option value="expense">ประเภท: รายจ่าย</option>
-              <option value="income">ประเภท: รายรับ</option>
-              <option value="transfer">ประเภท: โอนย้ายบัญชี</option>
-            </select>
-
-            <select
-              value={newRuleAccount}
-              onChange={(e) => setNewRuleAccount(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold"
-            >
-              {accounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  บัญชี: {a.name}
-                </option>
-              ))}
-            </select>
-
+        <div className="flex gap-2">
+          <input
+            type="password"
+            value={settings.geminiApiKey || ''}
+            onChange={(e) =>
+              setSettings((prev) => ({ ...prev, geminiApiKey: e.target.value }))
+            }
+            placeholder="วาง Gemini API Key ที่ขึ้นต้นด้วย AIzaSy..."
+            className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono focus:outline-none focus:border-emerald-500"
+          />
+          {settings.geminiApiKey && (
             <button
-              type="submit"
-              className="py-2 px-4 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 transition"
+              type="button"
+              onClick={() => {
+                setSettings((prev) => ({ ...prev, geminiApiKey: '' }));
+                showToast('ล้าง API Key เรียบร้อยแล้ว', 'info');
+              }}
+              className="px-3 py-2 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold hover:bg-slate-200"
             >
-              + เพิ่มรายการประจำ
+              ล้างคีย์
             </button>
-          </div>
-        </form>
-
-        {/* Active Recurring List */}
-        <div className="space-y-2.5">
-          {recurringRules.map((rule) => {
-            const acc = accounts.find((a) => a.id === rule.account_id);
-            return (
-              <div
-                key={rule.id}
-                className="p-3 rounded-2xl border border-slate-200 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <Repeat className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                    <p className="text-xs font-bold text-slate-800 truncate">{rule.title}</p>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">
-                      {freqLabel[rule.frequency]}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    {formatTHB(rule.amount)} • {acc?.name || 'ไม่ระบุบัญชี'}
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onRunRecurringNow(rule)}
-                    className="px-2.5 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-500 flex items-center gap-1"
-                  >
-                    <Play className="w-3 h-3" />
-                    <span>จดรอบนี้</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRecurringRules((prev) => prev.filter((r) => r.id !== rule.id))
-                    }
-                    className="p-1.5 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+          )}
         </div>
       </section>
-    </div>
-  );
-}
 
-// ============================================================================
-// 13. แท็บบัญชี & ตั้งค่า (Accounts & Evening Catch-up Settings)
-// ============================================================================
-
-function AccountsAndSettingsView({
-  computedAccounts,
-  setAccounts,
-  settings,
-  setSettings,
-  onPayCreditCardBill,
-  onOpenEveningModal,
-  onResetDemoData,
-  showToast,
-}) {
-  const [name, setName] = useState('');
-  const [type, setType] = useState('bank');
-  const [bankCode, setBankCode] = useState('KBANK');
-  const [last4, setLast4] = useState('');
-  const [openingBalance, setOpeningBalance] = useState('');
-  const [creditLimit, setCreditLimit] = useState('50000');
-  const [statementDay, setStatementDay] = useState('20');
-  const [dueDay, setDueDay] = useState('5');
-
-  const handleAddAccount = (e) => {
-    e.preventDefault();
-    if (!name.trim()) return;
-    const bankMeta = BANK_CODES.find((b) => b.code === bankCode);
-    const isCC = type === 'credit_card';
-    const newAcc = {
-      id: `acc_${Date.now()}`,
-      name: name.trim(),
-      type,
-      bank_code: bankCode,
-      account_last4: last4.trim().slice(0, 4),
-      opening_balance: isCC ? 0 : Number(openingBalance) || 0,
-      current_balance: isCC ? Number(openingBalance) || 0 : Number(openingBalance) || 0,
-      credit_limit: isCC ? Number(creditLimit) || 0 : null,
-      statement_day: isCC ? Math.min(31, Math.max(1, Number(statementDay) || 20)) : null,
-      due_day: isCC ? Math.min(31, Math.max(1, Number(dueDay) || 5)) : null,
-      color: bankMeta?.color || '#0f172a',
-    };
-    setAccounts((prev) => [...prev, newAcc]);
-    setName('');
-    setLast4('');
-    setOpeningBalance('');
-    showToast(isCC ? 'เพิ่มบัตรเครดิตใหม่เรียบร้อยแล้ว' : 'เพิ่มบัญชีใหม่เรียบร้อยแล้ว');
-  };
-
-  return (
-    <div className="space-y-5">
       {/* 1. Multi-Accounts & Credit Cards Management */}
       <section className="bg-white rounded-3xl p-4 border border-slate-200/80 shadow-sm space-y-4">
         <div>
